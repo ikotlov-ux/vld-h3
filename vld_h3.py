@@ -618,6 +618,8 @@ class ZonCfg:
     sheet: str = P("Изменённые по таксации", "Лист", "", "text")
     extra: dict = P(dict(ZON_EXTRA), "Баллы кодов вне таблицы", "Код=балл через запятую; применяются к кодам, отсутствующим в D3 (п. 8.9.3).", "text")
     unmatched: str = P("na", "Тип вне таблицы", "Балл прочих типов, отсутствующих в D3 и в списке выше (п. 8.9.3).", "choice", choices=NA_OR_SCORE)
+    fill_v4_class: bool = P(False, "Достраивать зональность по классу V4", "Гексагоны без выдела слоя экосистем получают балл по названию класса (Map_Class) из V4 и таблице «класс → балл» ниже "
+                            "(решение от 06.12.2026; только при импорте V4).", "bool")
     cepl: dict = P(dict(CEPL_ZON), "Баллы классов типологии 2025 г. (ЦЭПЛ)", "Класс=балл; по умолчанию — решение от 13.11.2026: 1 — доминируют сосна, ель, липа, дуб, ясень, клён; "
                    "3 — антропогенно трансформированные; 2 — остальные (п. 8.9.6). "
                    "Классы вне встроенной типологии (новое название класса из файла D2) добавляются сюда с баллом 1–3 — "
@@ -1045,6 +1047,12 @@ class AnamCfg(FgCfg):
     with_fish: bool = P(True, "Включать рыб", "Как в 2025 г.: находки рыб учитываются вместе с амфибиями и рептилиями "
                         "в окне способа А (решение от 12.11.2026). Выкл. — рыбы отделяются (блок «Рыбы», п. 8.4а).", "bool")
     taxon_field: str = P("", "Поле таксономической группы", "Пусто — автоподбор; используется при отделении рыб.", "text")
+    unit: str = P("fg", "Единица подсчёта в окне", "fg — число трофических групп (хищники, всеядные, планктофаги); taxon — число таксономических классов "
+                  "(амфибии, рептилии, рыбы); 1 класс → 3, 2 → 2, 3 → 1 (способ А, пороги t1 = 1, t2 = 2). "
+                  "Схема taxon (решение от 06.12.2026) даёт все три балла там, где трёх трофических групп в окне нет.", "choice",
+                  choices={"fg": "трофические группы", "taxon": "таксономические классы"})
+    keep_alien: bool = P(False, "Не исключать чужеродные виды", "Находки видов справочника чужеродных учитываются в ценности наравне с нативными "
+                         "(решение от 06.12.2026); в нагрузке d_alien они остаются.", "bool")
 
 
 def _anam():
@@ -3388,6 +3396,31 @@ def log_recommendation(label: str, rec: dict):
                  r["reason"], "Б" if r["chosen"] == "B" else "А")
 
 
+def taxon_class_of_points(pts: pd.DataFrame, ctx: Ctx, taxon_field: str = ""):
+    """Таксономический класс находки низших позвоночных: «амфибии», «рептилии», «рыбы»; не определён — None.
+
+    Признак — поле таксономической группы; для пустых значений рыбы определяются по справочнику рыб."""
+    tv = coalesce_fields(pts, TAXON_NAMES, taxon_field)
+    sv = coalesce_fields(pts, SPECIES_NAMES, getattr(ctx.cfg.fish, "species_field", ""))
+    rv = coalesce_fields(pts, SPECIES_RU_NAMES)
+    ref_lat, ref_ru = load_fg_reference("fish", ctx.cfg.fish.ref_files, ctx, ctx.cfg.fish.ref_mode)
+    out = []
+    for i in range(len(pts)):
+        t = str(tv.iloc[i]).strip().lower() if tv is not None and pd.notna(tv.iloc[i]) else ""
+        if t in ("", "nan", "none"):
+            fish = (sv is not None and norm_species(sv.iloc[i]) in ref_lat) or (rv is not None and norm_species(rv.iloc[i]) in ref_ru)
+            out.append("рыбы" if fish else None)
+        elif is_fish_taxon(t):
+            out.append("рыбы")
+        elif t.startswith("амфиб") or "земновод" in t:
+            out.append("амфибии")
+        elif t.startswith("рептил") or "пресмык" in t:
+            out.append("рептилии")
+        else:
+            out.append(None)
+    return out
+
+
 def fg_indicator(name: str, group: str, cfg, ctx: Ctx, label: str):
     """Балл ФГ (млекопитающие, низшие позвоночные) и исходное значение по гексагонам."""
     pts, rep = read_points(cfg.files, label, ctx)
@@ -3399,12 +3432,22 @@ def fg_indicator(name: str, group: str, cfg, ctx: Ctx, label: str):
         if not len(pts):
             return None
     surveyed0 = set(pts.oopt_id.dropna().unique())
-    pts, r1 = drop_alien(pts, ctx, label, cfg.species_field)
+    if group == "anam" and getattr(cfg, "unit", "fg") == "taxon":
+        pts = pts.assign(_tx=taxon_class_of_points(pts, ctx, getattr(cfg, "taxon_field", "")))
+        pts = pts[pts._tx.notna()].reset_index(drop=True)
+    if group == "anam" and getattr(cfg, "keep_alien", False):
+        r1 = {"alien_excluded": "не исключались (anam.keep_alien)"}
+    else:
+        pts, r1 = drop_alien(pts, ctx, label, cfg.species_field)
     rep.update(r1)
     surveyed0 -= set(pts.oopt_id.dropna().unique())  # ООПТ, где все находки — чужеродные виды
     if not len(pts):
         return None
-    pts, rep2 = fg_of_points(pts, cfg, group, ctx, label)
+    if group == "anam" and getattr(cfg, "unit", "fg") == "taxon":
+        rep2 = {"unit": "taxon"}
+        pts = pts.assign(_fg=[{t} for t in pts._tx])
+    else:
+        pts, rep2 = fg_of_points(pts, cfg, group, ctx, label)
     rep.update(rep2)
     pts = pts[pd.notna(pts.oopt_id)].reset_index(drop=True)
     surveyed = ctx.fam(set(pts.oopt_id.unique()) | surveyed0)
@@ -6109,6 +6152,7 @@ def build_current(cfg: Config, odict: OoptDict, prog: Progress):
             cg = cells_to_gdf(base.h3_id).merge(base[["h3_id", "oopt_id", "oopt"]], on="h3_id")
             bounds = cg.dissolve(by="oopt_id", as_index=False, aggfunc={"oopt": "first"})[["oopt_id", "oopt", "geometry"]]
         keep_v4 = {k: base[k].copy() for k in (i.v4_keep or []) if k in base.columns} if i.v4_path else {}
+        v4_class = base["eco_code"].copy() if (i.v4_path and "eco_code" in base.columns) else None
         prim, ctx = compute_primary(base, bounds, res_used, cfg, odict, prog)
         inputs_used += ctx.inputs
         indicators = ctx.reports
@@ -6116,6 +6160,13 @@ def build_current(cfg: Config, odict: OoptDict, prog: Progress):
         extra_tables = getattr(ctx, "extra_tables", {})
         cols = [c for c in prim.columns if c != "h3_id"]
         base = base.drop(columns=[c for c in cols if c in base.columns]).merge(prim, on="h3_id", how="left")
+        if cfg.zon.fill_v4_class and v4_class is not None and "v_zon" in base.columns:
+            cz_ = {**CEPL_ZON, **{str(k): v for k, v in (getattr(cfg.zon, "cepl", None) or {}).items()}}
+            by_name = {CEPL_TYPOLOGY[k][1].strip().lower(): int(v) for k, v in cz_.items() if k in CEPL_TYPOLOGY and str(v).strip() in ("1", "2", "3")}
+            fill = v4_class.astype(str).str.strip().str.lower().map(by_name)
+            gap = base["v_zon"].isna().to_numpy() & fill.notna().to_numpy()
+            base.loc[gap, "v_zon"] = fill.to_numpy()[gap]
+            log.info("зональность: %d гексагонов без выдела получили балл по классу V4", int(gap.sum()))
         for k, ser in keep_v4.items():
             base[k] = ser.values
             log.info("поле %s сохранено из V4 (первичный расчёт не заменяет)", k)
