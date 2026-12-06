@@ -902,7 +902,8 @@ class SplitCfg:
     buildings: list = P([], "Здания", "Пусто — здания раздела «Фрагментация» (D16б).", "files", filetypes=VEC_TYPES)
     paved_only: bool = P(True, "Только твёрдое покрытие (is_paved = 1)", "", "bool")
     exclude_highway: list = P(["proposed", "construction"], "Исключаемые highway", "", "list")
-    road_width: float = P(0.0, "Ширина коридора дорог, м", "0 — линия растеризуется по ячейкам, которых она касается (одна ячейка сетки переноса).", "float")
+    cell: float = P(10.0, "Шаг растра, м", "Слой экосистем не используется: ареал — территория ООПТ, разрезанная дорогами и зданиями.", "float", min=1, max=100)
+    road_width: float = P(0.0, "Ширина коридора дорог, м", "0 — линия растеризуется по ячейкам, которых она касается.", "float")
     t1: float = P(5.0, "Порог 1, га", "A ≤ t1 → 3.", "float")
     t2: float = P(20.0, "Порог 2, га", "t1 < A ≤ t2 → 2; A > t2 → 1.", "float")
     inclusive: bool = P(False, "Включать границу в верхний класс (≥)", "Без флажка — строгое неравенство A > порога.", "bool")
@@ -1224,6 +1225,7 @@ PRESETS: dict[str, dict] = {
         "inv": {"value": "species", "ref_mode": "all"},
         "ecosys": {"typology": "2025"},
         "frag": {"engine": "vector"},
+        "split": {"paved_only": False},
     },
     "2026 — базовый": {
         "project": {"calc_year": 2026, "param_set": "2026 — базовый"},
@@ -4337,58 +4339,61 @@ def _read_lines(ctx: Ctx, files, c, section: str, keep_cols: bool = True):
 
 
 def split_indicator(ctx: Ctx):
-    """Дробление ареала d_split (п. 10.2.9): площадь связного ареала неантропогенной поверхности (классы 1–5 типологии:
-    лес, луг, кустарник, болото, вода), разрезанного дорожно-тропиночной сетью и зданиями; балл A > t2 → 1, t1 < A ≤ t2 → 2,
-    A ≤ t1 → 3. Площадь гексагона — среднее площадей ареалов по его ячейкам (доля пересечения, п. 10.2.5); гексагон без
-    неантропогенных ячеек — н/д."""
+    """Дробление ареала d_split (п. 10.2.9). Слой экосистем не используется: ареал — территория ООПТ (ячейки сетки H3
+    раздела), разрезанная дорожно-тропиночной сетью и зданиями. Расчёт по растру шага cell м отдельно для каждой ООПТ;
+    связные области (8 соседей) получают площадь, гексагон — среднее площадей ареалов по своим ячейкам растра.
+    Балл: A > t2 → 1, t1 < A ≤ t2 → 2, A ≤ t1 → 3; гексагон без ячеек растра — н/д."""
     from rasterio import features
+    from rasterio.transform import from_origin
     from scipy import ndimage
-    eco = ctx.eco
-    if eco is None:
-        return None
     c = ctx.cfg.split
     fc = ctx.cfg.frag
-    gg = geo()
     roads = _read_lines(ctx, c.roads or fc.roads, c, "d_split")
     blds = _read_lines(ctx, c.buildings or fc.buildings, c, "d_split")
-    d = eco["d"].set_index("fid")
-    sclass_of = np.zeros(int(d.index.max()) + 1, dtype=np.uint8)
-    sclass_of[d.index.values] = d.sclass.values
-    s = float(eco["cell"])
+    g = ctx.grid
+    s = float(c.cell)
     st = ndimage.generate_binary_structure(2, 1 if int(c.connectivity) == 4 else 2)
-    parts = []
+    polys = cells_to_gdf(g.h3_id, crs=METRIC_CRS).set_index("h3_id").geometry
+    val = pd.Series(np.nan, index=g.h3_id)
     n_patch = 0
-    for w in eco["windows"]:
+    for oid, sub in g.groupby("oopt_id"):
         check_stop()
-        cls = sclass_of[w["idx"]]
-        nat = (cls >= 1) & (cls <= 5)
-        tr, shp = w["transform"], w["shape"]
-        bx0, by1 = w["origin"]
-        box = gg["shapely"].box(bx0, by1 - shp[0] * s, bx0 + shp[1] * s, by1)
+        ids = sub.h3_id.tolist()
+        pg = polys.loc[ids]
+        x0, y0, x1, y1 = pg.total_bounds
+        x0, y1 = np.floor(x0 / s) * s - s, np.ceil(y1 / s) * s + s
+        shp = (int((y1 - (y0 - s)) / s) + 2, int((x1 + s - x0) / s) + 2)
+        tr = from_origin(x0, y1, s, s)
+        idx = features.rasterize([(gm, k + 1) for k, gm in enumerate(pg.values)], out_shape=shp, transform=tr, fill=0,
+                                 dtype="int32")
+        nat = idx > 0
+        box = ctx_box = None
+        bx = (x0, y1 - shp[0] * s, x0 + shp[1] * s, y1)
+        box = geo()["shapely"].box(*bx)
         for layer in (roads, blds):
             if layer is None:
                 continue
-            sub = layer[layer.intersects(box)]
+            ss = layer[layer.intersects(box)]
             wd = float(c.road_width) / 2.0 if (layer is roads and c.road_width > 0) else 0.0
-            geoms = list(sub.geometry.buffer(wd) if wd > 0 else sub.geometry)
+            geoms = list(ss.geometry.buffer(wd) if wd > 0 else ss.geometry)
             if geoms:
-                m = features.rasterize([(gm, 1) for gm in geoms], out_shape=shp, transform=tr, fill=0, all_touched=True, dtype="uint8")
+                m = features.rasterize([(gm, 1) for gm in geoms], out_shape=shp, transform=tr, fill=0, all_touched=True,
+                                       dtype="uint8")
                 nat &= (m == 0)
         lbl, n = ndimage.label(nat, structure=st)
         n_patch += int(n)
         if not n:
             continue
         areas = np.bincount(lbl.ravel()).astype(float) * s * s / 1e4
-        areas[0] = np.nan
-        r, cc, cells, keep = w["r"], w["c"], w["cells"], w["keep"]
-        a = areas[lbl[r, cc]]
-        sel = keep & ~np.isnan(a)
-        parts.append(pd.DataFrame({"h3_id": cells[sel], "a": a[sel]}))
-    g = ctx.grid
-    if not parts:
-        return None
-    cv = pd.concat(parts, ignore_index=True)
-    A = g.h3_id.map(cv.groupby("h3_id").a.mean()).astype(float)
+        areas[0] = 0.0
+        a_px = areas[lbl]
+        ok = (idx > 0) & (lbl > 0)
+        cnt = np.bincount(idx[ok], minlength=len(ids) + 1)
+        tot = np.bincount(idx[ok], weights=a_px[ok], minlength=len(ids) + 1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = np.where(cnt > 0, tot / cnt, np.nan)
+        val.loc[ids] = mean[1:]
+    A = g.h3_id.map(val).astype(float)
     if c.inclusive:
         sc = np.where(A >= c.t2, 1, np.where(A >= c.t1, 2, 3)).astype(float)
     else:
@@ -5856,7 +5861,7 @@ def compute_primary(base: pd.DataFrame, bounds, res: int, cfg, odict, prog):
         steps.append(("чужеродные виды животных", lambda: alien_indicator(ctx)))
     if on("frag", cfg.ecosys.path or cfg.frag.ready):
         steps.append(("фрагментация", lambda: frag_indicator(ctx)))
-    if cfg.ecosys.path and (cfg.split.roads or cfg.frag.roads) and on("split", True):
+    if (cfg.split.roads or cfg.frag.roads) and on("split", True):
         steps.append(("дробление ареала", lambda: split_indicator(ctx)))
     for k, (msg, fn) in enumerate(steps):
         prog(0.12 + 0.12 * k / max(len(steps), 1), f"частные показатели: {msg}")
