@@ -43,7 +43,7 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 APP_NAME = "VLD-H3"
 APP_TITLE = "VLD-H3: Ценность – Нагрузка – Нарушенность"
 HERE = Path(__file__).resolve().parent
@@ -155,7 +155,7 @@ BUILTIN_PARENT = {"BIR": "TSA"}
 
 # Частные показатели (прил. В ТЗ)
 V_COMPONENTS = ["v_ins", "v_mam", "v_anam", "v_fish", "v_bird", "v_rarebird", "v_aqua", "v_rare", "v_cap", "v_zon", "v_qbs"]
-D_COMPONENTS = ["d_inv", "d_frag", "d_alien"]
+D_COMPONENTS = ["d_inv", "d_frag", "d_split", "d_alien"]
 # Показатели, выключенные по умолчанию (решение от 12.11.2026): рыбы входят в «низшие позвоночные» (v_anam),
 # птицы — до получения данных орнитолога (включаются вместе с редкими птицами)
 V_OFF_DEFAULT = ["v_fish", "v_bird", "v_rarebird"]
@@ -165,7 +165,7 @@ METHOD_B_ENABLED = False
 INT_FIELDS = ["V", "L", "D", "V_arch", "D_arch", "n_V", "n_D", "calc_year", "load_cat", "inv_n", "alien_n",
               "rare_raw", "cap_raw", "zon_raw", "v_phyt", "v_zpl", "v_zbn"] + V_COMPONENTS + D_COMPONENTS
 INT_FIELDS += ["n_eco", "photo_n", "infra_n", "photo_cat", "infra_cat", "l_sum", "l_raw", "l_cat5"]
-RAW_FIELDS = ["eco_code", "eco_share", "n_eco", "rare_raw", "cap_raw", "cap_ha", "zon_raw", "inv_n", "alien_n", "load_cat",
+RAW_FIELDS = ["eco_code", "eco_share", "n_eco", "rare_raw", "cap_raw", "cap_ha", "split_ha", "zon_raw", "inv_n", "alien_n", "load_cat",
               "mam_n", "anam_n", "fish_n", "bird_n", "ins_raw", "ins_bio", "qbs_raw", "qbs_dist", "frag_raw",
               "photo_n", "infra_n", "photo_cat", "infra_cat", "l_sum", "l_raw", "l_cat5"]
 
@@ -442,6 +442,7 @@ class InputsCfg:
                       choices={"na": "н/д", "number": "число 0 (как в V4)"})
     lat_range: list = P([55.1, 56.1], "Допустимая широта", "Точки вне диапазона исключаются; перестановка широты и долготы исправляется (п. 5.7).", "list")
     lon_range: list = P([36.8, 38.1], "Допустимая долгота", "", "list")
+    v4_keep: list = P([], "Поля, сохраняемые из V4", "Поля V4 (например, v_ins, v_zon, v_qbs, load_cat), которые первичный расчёт не заменяет: V5-2025 берёт эти показатели из V4. Требует заданного эталона V4.", "list")
     far_km: float = P(10.0, "Предельное удаление точек от ООПТ, км", "Более удалённые точки исключаются с записью в журнал; 0 — без проверки.", "float")
 
 
@@ -894,6 +895,20 @@ class FragCfg:
     ready_field: str = P("metrics_avg", "Поле индекса готового слоя", "", "text")
 
 
+@dataclass
+class SplitCfg:
+    """Дробление ареала (п. 10.2.9)"""
+    roads: list = P([], "Дорожно-тропиночная сеть", "Пусто — берётся сеть раздела «Фрагментация» (D16а).", "files", filetypes=VEC_TYPES)
+    buildings: list = P([], "Здания", "Пусто — здания раздела «Фрагментация» (D16б).", "files", filetypes=VEC_TYPES)
+    paved_only: bool = P(True, "Только твёрдое покрытие (is_paved = 1)", "", "bool")
+    exclude_highway: list = P(["proposed", "construction"], "Исключаемые highway", "", "list")
+    road_width: float = P(0.0, "Ширина коридора дорог, м", "0 — линия растеризуется по ячейкам, которых она касается (одна ячейка сетки переноса).", "float")
+    t1: float = P(5.0, "Порог 1, га", "A ≤ t1 → 3.", "float")
+    t2: float = P(20.0, "Порог 2, га", "t1 < A ≤ t2 → 2; A > t2 → 1.", "float")
+    inclusive: bool = P(False, "Включать границу в верхний класс (≥)", "Без флажка — строгое неравенство A > порога.", "bool")
+    connectivity: int = P(8, "Связность", "4 или 8 соседей (п. 10.2.9: восемь).", "int", min=4, max=8)
+
+
 # Палитры карт (прил. Б ТЗ). Порядок цветов линейных палитр — классы 1 → 3 (1 → 5).
 PAL3 = {
     "Светофор": ["#e31a1c", "#ffd700", "#1a9641"],
@@ -1076,6 +1091,7 @@ class Config:
     inv: InvCfg = field(default_factory=InvCfg)
     alien: AlienCfg = field(default_factory=AlienCfg)
     frag: FragCfg = field(default_factory=FragCfg)
+    split: SplitCfg = field(default_factory=SplitCfg)
     maps: MapCfg = field(default_factory=MapCfg)
     mapstyle: MapStyleCfg = field(default_factory=MapStyleCfg)
     mappal: MapPalCfg = field(default_factory=MapPalCfg)
@@ -1132,7 +1148,7 @@ SECTION_TITLES = {
     "bird": ("Птицы", 2), "rarebird": ("Редкие виды птиц", 2), "aqua": ("Гидробионты", 2), "rare": ("Редкие виды растений", 2),
     "cap": ("Ёмкость выдела", 2), "zon": ("Зональность", 2), "qbs": ("QBS почв", 2),
     "recload": ("Нагрузка: фотографии и объекты", 3),
-    "inv": ("Инвазивные растения", 4), "alien": ("Чужеродные инвазивные виды животных", 4), "frag": ("Фрагментация", 4),
+    "inv": ("Инвазивные растения", 4), "split": ("Дробление ареала", 4), "alien": ("Чужеродные инвазивные виды животных", 4), "frag": ("Фрагментация", 4),
     "agg_V": ("Агрегация V", 5), "quant_V": ("Квантование V", 5),
     "quant_L": ("Квантование L", 5), "agg_D": ("Агрегация D", 5), "quant_D": ("Квантование D", 5),
     "output": ("Выходные данные", 6), "archive": ("Архив годичных результатов", 6),
@@ -1193,6 +1209,21 @@ PRESETS: dict[str, dict] = {
         "quant_V": {"method": "excel_tertiles", "domain": "all"},
         "quant_D": {"method": "excel_tertiles", "domain": "all"},
         "quant_L": {"method": "direct", "bins": [1, 2]},
+    },
+    "2025 — V5": {
+        # V5-2025: точки и экосистемы 2025 г., изменённые алгоритмы (решения от 06.12.2026); V4 не пересчитывается.
+        # Из V4 берутся насекомые, зональность, QBS (0 → н/д) и нагрузка; ёмкость уходит из Ценности в Нарушенность (d_split).
+        "project": {"calc_year": 2025, "param_set": "2025 — V5"},
+        "inputs": {"inv_rule": "v4", "qbs_zero": "na", "v4_keep": ["v_ins", "v_zon", "v_qbs", "load_cat"]},
+        "agg_V": {"components": ["v_ins", "v_mam", "v_anam", "v_bird", "v_rare", "v_zon", "v_qbs"]},
+        "agg_D": {"components": ["d_inv", "d_frag", "d_split"]},
+        "quant_V": {"method": "balanced", "domain": "all"},
+        "quant_D": {"method": "excel_tertiles", "domain": "all"},
+        "quant_L": {"method": "direct", "bins": [1, 2]},
+        "rare": {"rings": 0, "absent": "na"},
+        "inv": {"value": "species", "ref_mode": "all"},
+        "ecosys": {"typology": "2025"},
+        "frag": {"engine": "vector"},
     },
     "2026 — базовый": {
         "project": {"calc_year": 2026, "param_set": "2026 — базовый"},
@@ -2017,7 +2048,7 @@ LON_NAMES = ["lon", "long", "lng", "longitude", "долгота", "long (дол�
 SPECIES_NAMES = ["вид (латинское название)", "вид (латынь)", "латинское название", "species", "scientificname",
                  "taxon", "таксон", "вид", "вид (лат.)"]
 SPECIES_RU_NAMES = ["вид (русск название)", "вид (русск.)", "русское название", "rus_name", "common_name"]
-FG_NAMES = ["фг", "фг (функциональная группа)", "fun_group_num", "fg", "fgnum", "функциональная группа, номер",
+FG_NAMES = ["функционал", "фг", "фг (функциональная группа)", "fun_group_num", "fg", "fgnum", "функциональная группа, номер",
             "fun_group", "функциональная группа"]
 COUNT_NAMES = ["численность", "число особей", "count", "individualcount", "n"]
 TAXON_NAMES = ["группа таксономическая", "таксономическая группа", "сист. группа", "систематическая группа", "таксон",
@@ -4288,6 +4319,90 @@ def cap_indicator(ctx: Ctx):
     return pd.DataFrame({"h3_id": g.h3_id, "cap_ha": fid.map(a).round(3), "v_cap": s})
 
 
+def _read_lines(ctx: Ctx, files, c, section: str, keep_cols: bool = True):
+    """Слои линий и полигонов D16 в метрической СК с отбором по highway и is_paved."""
+    out = []
+    for f in files:
+        r = read_any_table(f)
+        ctx.inputs.append(str(split_layer(f)[0]))
+        r = (r.set_crs(GEO_CRS) if r.crs is None else r).to_crs(METRIC_CRS)
+        n0 = len(r)
+        if getattr(c, "exclude_highway", None) and "highway" in r:
+            r = r[~r.highway.isin(c.exclude_highway)]
+        if getattr(c, "paved_only", False) and "is_paved" in r:
+            r = r[pd.to_numeric(r.is_paved, errors="coerce") == 1]
+        out.append(r[["geometry"]])
+        ctx.report(section, **{f"layer_{Path(f).name}": {"all": int(n0), "used": int(len(r))}})
+    return pd.concat(out, ignore_index=True) if out else None
+
+
+def split_indicator(ctx: Ctx):
+    """Дробление ареала d_split (п. 10.2.9): площадь связного ареала неантропогенной поверхности (классы 1–5 типологии:
+    лес, луг, кустарник, болото, вода), разрезанного дорожно-тропиночной сетью и зданиями; балл A > t2 → 1, t1 < A ≤ t2 → 2,
+    A ≤ t1 → 3. Площадь гексагона — среднее площадей ареалов по его ячейкам (доля пересечения, п. 10.2.5); гексагон без
+    неантропогенных ячеек — н/д."""
+    from rasterio import features
+    from scipy import ndimage
+    eco = ctx.eco
+    if eco is None:
+        return None
+    c = ctx.cfg.split
+    fc = ctx.cfg.frag
+    gg = geo()
+    roads = _read_lines(ctx, c.roads or fc.roads, c, "d_split")
+    blds = _read_lines(ctx, c.buildings or fc.buildings, c, "d_split")
+    d = eco["d"].set_index("fid")
+    sclass_of = np.zeros(int(d.index.max()) + 1, dtype=np.uint8)
+    sclass_of[d.index.values] = d.sclass.values
+    s = float(eco["cell"])
+    st = ndimage.generate_binary_structure(2, 1 if int(c.connectivity) == 4 else 2)
+    parts = []
+    n_patch = 0
+    for w in eco["windows"]:
+        check_stop()
+        cls = sclass_of[w["idx"]]
+        nat = (cls >= 1) & (cls <= 5)
+        tr, shp = w["transform"], w["shape"]
+        bx0, by1 = w["origin"]
+        box = gg["shapely"].box(bx0, by1 - shp[0] * s, bx0 + shp[1] * s, by1)
+        for layer in (roads, blds):
+            if layer is None:
+                continue
+            sub = layer[layer.intersects(box)]
+            wd = float(c.road_width) / 2.0 if (layer is roads and c.road_width > 0) else 0.0
+            geoms = list(sub.geometry.buffer(wd) if wd > 0 else sub.geometry)
+            if geoms:
+                m = features.rasterize([(gm, 1) for gm in geoms], out_shape=shp, transform=tr, fill=0, all_touched=True, dtype="uint8")
+                nat &= (m == 0)
+        lbl, n = ndimage.label(nat, structure=st)
+        n_patch += int(n)
+        if not n:
+            continue
+        areas = np.bincount(lbl.ravel()).astype(float) * s * s / 1e4
+        areas[0] = np.nan
+        r, cc, cells, keep = w["r"], w["c"], w["cells"], w["keep"]
+        a = areas[lbl[r, cc]]
+        sel = keep & ~np.isnan(a)
+        parts.append(pd.DataFrame({"h3_id": cells[sel], "a": a[sel]}))
+    g = ctx.grid
+    if not parts:
+        return None
+    cv = pd.concat(parts, ignore_index=True)
+    A = g.h3_id.map(cv.groupby("h3_id").a.mean()).astype(float)
+    if c.inclusive:
+        sc = np.where(A >= c.t2, 1, np.where(A >= c.t1, 2, 3)).astype(float)
+    else:
+        sc = np.where(A > c.t2, 1, np.where(A > c.t1, 2, 3)).astype(float)
+    sc[A.isna().to_numpy()] = np.nan
+    s_ = pd.Series(sc, index=g.index)
+    rep = {"rule": f"A > {c.t2:g} га → 1; {c.t1:g} < A ≤ {c.t2:g} га → 2; A ≤ {c.t1:g} га → 3", "cell_m": s,
+           "connectivity": int(c.connectivity), "patches": n_patch,
+           "median_ha": float(np.nanmedian(A)) if A.notna().any() else None}
+    _score_report(rep, s_, g)
+    ctx.report("d_split", **rep)
+    return pd.DataFrame({"h3_id": g.h3_id, "split_ha": A.round(3), "d_split": s_})
+
+
 def biotop_of(code, bmap: dict):
     """Тип выдела → BIOTOP: коды 2026 г. по прил. Д, классы 2025 г. по обозначению (запасной вариант — CEPL_BIOTOP)."""
     if code is None or (isinstance(code, float) and np.isnan(code)):
@@ -5693,7 +5808,7 @@ def section_enabled(cfg, sec: str) -> bool:
 def primary_requested(cfg) -> bool:
     return bool(cfg.ecosys.path or cfg.ins.ratings or cfg.mam.files or cfg.anam.files or cfg.fish.files or cfg.bird.files or
                 cfg.aqua.files or cfg.rare.files or cfg.qbs.files or cfg.recload.photos or cfg.recload.objects or
-                cfg.recload.ready or cfg.inv.files or cfg.alien.files or cfg.frag.ready)
+                cfg.recload.ready or cfg.inv.files or cfg.alien.files or cfg.frag.ready or cfg.split.roads)
 
 
 def compute_primary(base: pd.DataFrame, bounds, res: int, cfg, odict, prog):
@@ -5741,6 +5856,8 @@ def compute_primary(base: pd.DataFrame, bounds, res: int, cfg, odict, prog):
         steps.append(("чужеродные виды животных", lambda: alien_indicator(ctx)))
     if on("frag", cfg.ecosys.path or cfg.frag.ready):
         steps.append(("фрагментация", lambda: frag_indicator(ctx)))
+    if cfg.ecosys.path and (cfg.split.roads or cfg.frag.roads) and on("split", True):
+        steps.append(("дробление ареала", lambda: split_indicator(ctx)))
     for k, (msg, fn) in enumerate(steps):
         prog(0.12 + 0.12 * k / max(len(steps), 1), f"частные показатели: {msg}")
         t = fn()
@@ -5986,6 +6103,7 @@ def build_current(cfg: Config, odict: OoptDict, prog: Progress):
             log.info("границы ООПТ для первичных данных — объединение ячеек сетки V4")
             cg = cells_to_gdf(base.h3_id).merge(base[["h3_id", "oopt_id", "oopt"]], on="h3_id")
             bounds = cg.dissolve(by="oopt_id", as_index=False, aggfunc={"oopt": "first"})[["oopt_id", "oopt", "geometry"]]
+        keep_v4 = {k: base[k].copy() for k in (i.v4_keep or []) if k in base.columns} if i.v4_path else {}
         prim, ctx = compute_primary(base, bounds, res_used, cfg, odict, prog)
         inputs_used += ctx.inputs
         indicators = ctx.reports
@@ -5993,6 +6111,9 @@ def build_current(cfg: Config, odict: OoptDict, prog: Progress):
         extra_tables = getattr(ctx, "extra_tables", {})
         cols = [c for c in prim.columns if c != "h3_id"]
         base = base.drop(columns=[c for c in cols if c in base.columns]).merge(prim, on="h3_id", how="left")
+        for k, ser in keep_v4.items():
+            base[k] = ser.values
+            log.info("поле %s сохранено из V4 (первичный расчёт не заменяет)", k)
         log.info("частные показатели по первичным данным: %s", ", ".join(c for c in cols if c in V_COMPONENTS + D_COMPONENTS + ["load_cat", "inv_n", "alien_n", "v_phyt", "v_zpl", "v_zbn"]))
     for t in i.score_tables:
         tab = import_score_table(t)
@@ -8900,7 +9021,8 @@ SECTION_COMPONENT = {"ins": ("agg_V", ["v_ins"]), "mam": ("agg_V", ["v_mam"]), "
                      "fish": ("agg_V", ["v_fish"]), "bird": ("agg_V", ["v_bird"]), "rarebird": ("agg_V", ["v_rarebird"]),
                      "aqua": ("agg_V", ["v_aqua", "v_phyt", "v_zpl", "v_zbn"]), "rare": ("agg_V", ["v_rare"]),
                      "cap": ("agg_V", ["v_cap"]), "zon": ("agg_V", ["v_zon"]), "qbs": ("agg_V", ["v_qbs"]),
-                     "inv": ("agg_D", ["d_inv"]), "alien": ("agg_D", ["d_alien"]), "frag": ("agg_D", ["d_frag"])}
+                     "inv": ("agg_D", ["d_inv"]), "alien": ("agg_D", ["d_alien"]), "frag": ("agg_D", ["d_frag"]),
+                     "split": ("agg_D", ["d_split"])}
 
 
 def section_summary(sec: str, vals: dict) -> str:
